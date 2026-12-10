@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.11.0
+
+- Add the solution conflict step that Octo shows as a wizard. When `OMQRCL/process` is refused (`OMQB501`, `OMQB504`), `tdoms_connection_list_process` now connects the person's connection-list entries one by one and returns each conflict with the object, the task that already has it and the numbered choices, instead of a blank error. `tdoms_solution_connect` does the same for a direct connect. The new `tdoms_solution_conflict_resolve` carries out the choice the person picked (skip, remove from the list, or one of the connect choices) and previews it without `confirm: true`.
+- Treat HTTP 409 from `OMQRTO/prepare` as what it is: a prepared transfer with pre-transfer checks. `tdoms_transfer_prepare` returns the transfer number and each check with what it found and who may accept it. `tdoms_transfer_execute_number` does not run such a transfer until `confirmChecks: true` is passed, and never when a check is not the signed-in person's to accept.
+- Fix reads that asked for a table or column the site does not have: task and object transfer history (`OMFTH` for a task; no task filter on object history), task log history (`OMQRLH/getLogHistory` with its nested request), connection list entries (`OMSCLV1`), compile overrides (`OMCOB`), labels (`OMLAB`, `OMLBO` by object), comments (`OMXCommentLink` by task or object), and the labels and transfers parts of `tdoms_task_details`. A filter a table cannot take is left out and named in the answer. A read TD/OMS refuses is now `ok: false` with the reason.
+- Add views to `tdoms_get_view`: `remoteJobs` (remote job monitor), `taskTransfers`, `logHistory`, `versionConflicts` and `connectionList`.
+- `tdoms_new_object_create` sends a data area to `tdoms_data_area_create` instead of failing with OMQ1047.
+- Failed calls carry the HTTP status and the parsed TD/OMS answer on the error.
+
 ## 0.10.4
 
 - Mark every tool with MCP annotations (`readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`) from one table in `src/tool-annotations.js`, so clients that review tool calls can let reads through. Registration fails for a tool missing from the table.

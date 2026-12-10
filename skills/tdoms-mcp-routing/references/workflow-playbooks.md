@@ -101,8 +101,8 @@ Full typed flow:
 1. Call `tdoms_transfer_select_targets` with `Checkout`, `Promote`, `Copy`, or `Move` as appropriate.
 2. Select a returned target; do not type a remembered environment code.
 3. Preview and approve `tdoms_transfer_prepare`.
-4. Stop if preparation reports pre-transfer checks, conflicts, missing dependencies, or warnings requiring a decision.
-5. Approve `tdoms_transfer_execute_number` using the returned transfer number.
+4. If preparation returns `needsDecision` with `preTransferChecks`, the transfer is prepared and waiting, not failed. Show the person each check, what it found and who may accept it, and ask whether to go on. Do not accept a check for them. If `blocked` is true, say which check blocks it and who can accept it; cancel the prepared transfer with `tdoms_transfer_cancel` if it will not be used.
+5. Approve `tdoms_transfer_execute_number` using the returned transfer number. Pass `confirmChecks: true` only after the person accepted the checks.
 6. Poll `tdoms_transfer_progress_number` and verify transfer history plus task/object state.
 
 The convenience tools `tdoms_checkout_*` and `tdoms_promote_*` can run several phases. Use them only when their complete request bodies have already been discovered and approved. A queued or running transfer is not completed.
@@ -165,11 +165,15 @@ Ratification:
 
 - Discover `revisions`, then use `revision-compare` or full source compare tools for read-only review.
 - Discover `conflicts` and read object/version context before resolving.
-- `solution-conflict` is discovery-only because resolution behavior may be site-specific.
+- Connecting an object can meet a solution conflict, most often `OMQ400B`: the object is already active on another task. `tdoms_connection_list_process` and `tdoms_solution_connect` then return `needsDecision` with `conflicts`: the object, the other task, and numbered choices (1 skip, 2 remove from the connection list, 3 and up connect in the way the choice says). This is a question for the person, not a dead end. Tell them which task already has the object and list the choices; when they pick one, call `tdoms_solution_conflict_resolve` with the object, the choice and `confirm: true`. Never pick a connect choice yourself, and never retry with `forceActiveSolution` on your own: two tasks then change the same object and someone has to bring the changes together before promotion.
+- Read the `versionConflicts` view (or `tdoms_object_version_conflicts`) for a task to see which other tasks changed the same objects.
 - Use `resolve-version-conflict` only when the server returns a documented resolution choice and the user approves the exact object/version decision.
 - Re-read conflicts and source history after execution.
 
 ## Logs, Spool Files, And Remote Jobs
+
+- Remote job monitor: `tdoms_get_view` `remoteJobs` lists what was sent to other systems (stores, test machines) with status, newest first; filter by `taskNumber` or `status`. `taskTransfers` lists a task's transfers and `logHistory` the jobs TD/OMS logged for it. Read one job's messages with `tdoms_log_messages`.
+- A data area is created with `tdoms_data_area_create`, never `tdoms_new_object_create`.
 
 - Use `logs` discovery or full log-history/message tools; preserve job and message identifiers.
 - Use `spoolFiles` discovery or spool list/fetch for diagnostics. Deletion is a separate confirmed mutation.

@@ -296,7 +296,7 @@ test("MCP clients can list tools without schema conversion errors", async () => 
 
   try {
     const tools = await client.listTools();
-    assert.equal(tools.tools.length, 244);
+    assert.equal(tools.tools.length, 245);
     assert.ok(tools.tools.some((tool) => tool.name === "tdoms_connection_list"));
     assert.ok(tools.tools.some((tool) => tool.name === "tdoms_analysis_impact"));
     assert.ok(tools.tools.some((tool) => tool.name === "tdoms_new_object_create"));
@@ -505,7 +505,7 @@ test("typed transfer wrappers map checkout flow fields to documented OMQRTO bodi
 
   assert.deepEqual(
     calls.map(({ service, path }) => `${service}${path}`),
-    ["OMQRTO/select", "OMQRTO/prepare", "OMQRTO/execute", "OMQRTO/progress"]
+    ["OMQRTO/select", "OMQRTO/prepare", "OMRDBA/get", "OMQRTO/execute", "OMQRTO/progress"]
   );
   assert.deepEqual(calls[0].body, {
     action: "Checkout",
@@ -540,11 +540,11 @@ test("typed transfer wrappers map checkout flow fields to documented OMQRTO bodi
     targetSubEnvironments: [],
     confirmation: true
   });
-  assert.deepEqual(calls[2].body, {
+  assert.deepEqual(calls[3].body, {
     transferNumber: "OT123456",
     schedules: []
   });
-  assert.deepEqual(calls[3].body, {
+  assert.deepEqual(calls[4].body, {
     transferNumber: "OT123456"
   });
 });

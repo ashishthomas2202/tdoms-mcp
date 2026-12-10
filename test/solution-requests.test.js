@@ -76,7 +76,7 @@ test("connect request nests connectData with fixNumber", () => {
   const body = buildConnectRequest({ applicationCode: "DEMO", taskNumber: "T0042", objectCode: "ORDENTRY", objectType: "*PGM", objectLibrary: "PRODLIB", environmentCode: "PRD" });
   assert.deepEqual(body, {
     interfaceLevel: "V3R0M0",
-    connectProcessingOptions: { updateBuffer: "1", updateDb: "1" },
+    connectProcessingOptions: { suggestAlternativeObject: "1", updateBuffer: "1", updateDb: "1" },
     connectData: { applicationCode: "DEMO", fixNumber: "T0042", objectCode: "ORDENTRY", objectType: "*PGM", objectLibrary: "PRODLIB", environmentCode: "PRD" }
   });
 });

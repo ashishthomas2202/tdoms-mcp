@@ -9,7 +9,7 @@
 //   graph  { nodes: [{ id, label, type, root }], edges: [{ from, to, relation }] }
 // `actions` are suggested follow-up tool calls: { label, tool, arguments }.
 
-export const VIEW_IDS = Object.freeze(["workManagement", "kanban", "analytics", "dependencyGraph", "buildQueue", "transferHistory"]);
+export const VIEW_IDS = Object.freeze(["workManagement", "kanban", "analytics", "dependencyGraph", "buildQueue", "transferHistory", "taskTransfers", "remoteJobs", "logHistory", "versionConflicts", "connectionList"]);
 
 export const VIEW_DESCRIPTIONS = Object.freeze({
   workManagement: "Task list as a table. Defaults to the current programmer's tasks.",
@@ -17,7 +17,12 @@ export const VIEW_DESCRIPTIONS = Object.freeze({
   analytics: "Task counts by status, programmer, type and release.",
   dependencyGraph: "Objects that reference or are referenced by one object. Needs objectCode, objectType, objectLibrary and memberCode.",
   buildQueue: "Build queue and compile status rows as a table.",
-  transferHistory: "Transfer history rows as a table."
+  transferHistory: "Transfer history of objects as a table. Filter by objectCode; it has no task filter.",
+  taskTransfers: "Transfers of one task (or the newest of an application), newest first: from, to, who, when, error flag.",
+  remoteJobs: "Remote job monitor: transfers sent to other systems (stores, test machines) with their status, newest first. Filter by taskNumber or status.",
+  logHistory: "Jobs TD/OMS logged for a task (transfers, compiles), newest first.",
+  versionConflicts: "Object version conflicts of a task: which other task changed the same object, and whether it is confirmed.",
+  connectionList: "The signed-in person's connection list: objects waiting to be connected to a task."
 });
 
 export function buildTaskTableView(records, { context = {}, total } = {}) {

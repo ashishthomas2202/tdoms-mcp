@@ -166,7 +166,13 @@ export function buildConnectRequest(fields, options = {}) {
   });
   return {
     interfaceLevel: INTERFACE_LEVEL,
-    connectProcessingOptions: dropEmpty({ updateBuffer: "1", updateDb: "1", forceActiveSolution: options.forceActiveSolution ? "1" : undefined }),
+    // Without a force, ask for alternatives so a conflict answer lists every choice.
+    connectProcessingOptions: dropEmpty({
+      suggestAlternativeObject: options.forceActiveSolution ? undefined : "1",
+      updateBuffer: "1",
+      updateDb: "1",
+      forceActiveSolution: options.forceActiveSolution ? "1" : undefined
+    }),
     connectData
   };
 }

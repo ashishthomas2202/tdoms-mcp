@@ -61,10 +61,10 @@ export function registerExtraTools(server, { store, clientFactory, ops, octo = {
       connectionId: connectionId.optional(),
       view: z.enum(VIEW_IDS),
       applicationCode: optionalText("Defaults to the working context application."),
-      taskNumber: optionalText("Limit build queue rows to one task."),
+      taskNumber: optionalText("Limit buildQueue, taskTransfers, remoteJobs, logHistory, versionConflicts or connectionList to one task."),
       programmer: optionalText("Defaults to the signed-in programmer for task views."),
       allUsers: z.boolean().optional().describe("Task views: include every programmer's tasks."),
-      status: optionalText("Task views: only this task status."),
+      status: optionalText("Task views: only this task status. remoteJobs: only this job status, such as *NORM or *TERM."),
       objectCode: optionalText("Object for dependencyGraph, buildQueue or transferHistory."),
       objectType: optionalText("Object type, such as *PGM or *FILE."),
       objectLibrary: optionalText("Object library."),
@@ -111,30 +111,66 @@ export function registerExtraTools(server, { store, clientFactory, ops, octo = {
       return result({ ok: true, ...buildDependencyGraphView(response, { context }), source: { ...source, kind: `OMQRIA${path}` }, generatedAt: new Date().toISOString() });
     }
 
-    const objectSelections = [
-      context.applicationCode && { field: "applicationCode", value: context.applicationCode, operator: "EQ" },
-      input.view === "buildQueue" && context.taskNumber && { field: "fixNumber", value: context.taskNumber, operator: "EQ" },
-      context.objectCode && { field: "objectCode", value: context.objectCode, operator: "EQ" },
-      context.objectType && { field: "objectType", value: context.objectType, operator: "EQ" },
-      context.memberCode && { field: "memberCode", value: context.memberCode, operator: "EQ" }
-    ].filter(Boolean);
-    const spec = input.view === "buildQueue"
-      ? { table: "OMXCreateObjectMonitorExtended", title: "Build Queue", noun: "build queue row", statusField: "processingStatus", fields: [["objectCode", "Object"], ["objectType", "Type"], ["memberCode", "Member"], ["processingStatus", "Status"], ["createStatus", "Create status"], ["job", "Job"], ["fixNumber", "Task"], ["environmentCode", "Environment"]] }
-      : { table: "OMXObjectTransferHistory", title: "Transfer History", noun: "transfer", fields: [["transferCode", "Transfer"], ["objectCode", "Object"], ["objectType", "Type"], ["memberCode", "Member"], ["versionNumber", "Version"], ["fromEnvironment", "From"], ["toEnvironment", "To"], ["systemDate", "Date"], ["errorIndicator", "Error"], ["job", "Job"]] };
+    if (input.view === "logHistory") {
+      if (!context.applicationCode) return result({ ok: false, view: input.view, blockers: ["logHistory needs applicationCode."] });
+      const response = await post(id, "OMQRLH", "/getLogHistory", {
+        applicationCode: context.applicationCode,
+        pagingDetails: { pageNumber: input.pageNumber ?? 1, pageSize: input.recordsPerPage ?? 50 },
+        filterRecords: compact({ taskNumber: context.taskNumber }),
+        searchFlags: { exactMatch: true, caseSensitive: false, isOROperator: false }
+      });
+      const jobs = (response?.jobLogsHistory || []).map(withJob).map((job) => ({
+        ...job,
+        // The log keeps dates as CYYMMDD and times as HHMMSS numbers.
+        incomeDate: String(job.incomeDate ?? "").replace(/^(\d)(\d\d)(\d\d)(\d\d)$/, (_, century, year, month, day) => `${19 + Number(century)}${year}-${month}-${day}`),
+        incomeTime: String(job.incomeTime ?? "").padStart(6, "0").replace(/^(\d\d)(\d\d)(\d\d)$/, "$1:$2:$3")
+      }));
+      return result({
+        ok: true,
+        ...buildRecordTableView(input.view, "Log History", jobs, { context, total: response?.totalRecords, noun: "logged job", fields: [["job", "Job"], ["userIDOrUserClass", "User"], ["taskNumber", "Task"], ["incomeDate", "Date"], ["incomeTime", "Time"]] }),
+        source: { ...source, kind: "OMQRLH/getLogHistory" },
+        generatedAt: new Date().toISOString()
+      });
+    }
+
+    const eq = (field, value) => value && { field, value, operator: "EQ" };
+    const byApplication = eq("applicationCode", context.applicationCode);
+    const byTask = eq("fixNumber", context.taskNumber);
+    const byObject = [eq("objectCode", context.objectCode), eq("objectType", context.objectType), eq("memberCode", context.memberCode)];
+    const newest = [{ fieldName: "systemDate", sortBy: "DESC" }, { fieldName: "systemTime", sortBy: "DESC" }];
+    const spec = {
+      buildQueue: { table: "OMXCreateObjectMonitorExtended", title: "Build Queue", noun: "build queue row", statusField: "processingStatus", selections: [byApplication, byTask, ...byObject], fields: [["objectCode", "Object"], ["objectType", "Type"], ["memberCode", "Member"], ["processingStatus", "Status"], ["createStatus", "Create status"], ["job", "Job"], ["fixNumber", "Task"], ["environmentCode", "Environment"]] },
+      transferHistory: { table: "OMXObjectTransferHistory", title: "Transfer History", noun: "transfer", selections: [byApplication, ...byObject], sortFields: newest, fields: [["transferCode", "Transfer"], ["objectCode", "Object"], ["objectType", "Type"], ["memberCode", "Member"], ["versionNumber", "Version"], ["fromEnvironment", "From"], ["toEnvironment", "To"], ["systemDate", "Date"], ["errorIndicator", "Error"], ["job", "Job"]] },
+      taskTransfers: { table: "OMFTH", title: "Task Transfers", noun: "transfer", statusField: "result", selections: [byApplication, byTask], sortFields: newest, fields: [["fixNumber", "Task"], ["transferCode", "Transfer"], ["fromEnvironment", "From"], ["toEnvironment", "To"], ["userIDOrUserClass", "User"], ["systemDate", "Date"], ["systemTime", "Time"], ["result", "Result"], ["job", "Job"]] },
+      remoteJobs: { table: "OMXRemoteJobMonitorExtended", title: "Remote Job Monitor", noun: "remote job", statusField: "status", selections: [byApplication, byTask, eq("status", context.status)], sortFields: [{ fieldName: "dateSent", sortBy: "DESC" }, { fieldName: "timeSent", sortBy: "DESC" }], fields: [["fixNumber", "Task"], ["transferCode", "Transfer"], ["userAddressDescription", "Sent to"], ["userAddressDistribution", "System"], ["fromEnvironment", "From"], ["toEnvironment", "To"], ["status", "Status"], ["result", "Result"], ["systemDate", "Date"], ["systemTime", "Time"], ["jobUserName", "User"], ["job", "Job"], ["shortFixDescription", "Task description"]] },
+      versionConflicts: { table: "OMOVC", title: "Version Conflicts", noun: "version conflict", statusField: "state", selections: [byApplication, byTask, ...byObject], fields: [["fixNumber", "Task"], ["objectCode", "Object"], ["objectType", "Type"], ["memberCode", "Member"], ["relatedFixNumber", "Other task"], ["state", "State"], ["userWhoGaveConfirmation", "Confirmed by"]] },
+      connectionList: { table: "OMSCLV1", title: "Connection List", noun: "connection list item", selections: [byApplication, byTask, eq("connectionListCode", String(input.programmer || (await store.getConnection(id))?.username || "").toUpperCase())], fields: [["objectCode", "Object"], ["objectType", "Type"], ["objectLibrary", "Library"], ["memberCode", "Member"], ["fixNumber", "Task"], ["objectAttribute", "Attribute"], ["versionNumber", "Version"]] }
+    }[input.view];
     const response = await ops.queryDatabase(store, id, {
       table: spec.table,
-      fieldSelections: objectSelections,
+      fieldSelections: spec.selections.filter(Boolean),
+      sortFields: spec.sortFields,
       pageNumber: input.pageNumber ?? 1,
       recordsPerPage: input.recordsPerPage ?? 50,
       returnTotalRecords: true
     }, clientFactory);
+    const failure = ops.tdomsFailure(response);
+    if (failure) return result({ ok: false, view: input.view, error: failure, source: { ...source, kind: `OMRDBA/${spec.table}` } });
     return result({
       ok: true,
-      ...buildRecordTableView(input.view, spec.title, ops.extractRecords(response).map(withJob), { context, total: totalOf(response), fields: spec.fields, noun: spec.noun, statusField: spec.statusField, statusFallback: spec.statusFallback }),
+      ...buildRecordTableView(input.view, spec.title, ops.extractRecords(response).map(withJob).map(withState), { context, total: totalOf(response), fields: spec.fields, noun: spec.noun, statusField: spec.statusField, statusFallback: spec.statusFallback }),
       source: { ...source, kind: `OMRDBA/${spec.table}` },
       generatedAt: new Date().toISOString()
     });
   });
+
+  // Plain words for the flags TD/OMS stores as 0 and 1.
+  function withState(record) {
+    const out = { ...record };
+    if ("errorIndicator" in record) out.result = String(record.errorIndicator ?? "").trim() === "0" ? "OK" : "Error";
+    if ("confirmed" in record) out.state = String(record.confirmed).trim() === "1" ? "Confirmed" : String(record.confirmationRequired).trim() === "1" ? "Needs confirmation" : "Not required";
+    return out;
+  }
 
   // TD/OMS returns the job as separate number and name fields.
   function withJob(record) {

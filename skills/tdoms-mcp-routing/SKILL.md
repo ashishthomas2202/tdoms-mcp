@@ -34,7 +34,7 @@ The tool list is grouped so that only the `core` group is loaded by default. Do 
 
 ## Show Views To The User
 
-Use `tdoms_get_view` for Work Management, Kanban, analytics, dependency graph, build queue, and transfer history. Each response carries a `summary` to relay in plain language and a `widget` (`board`, `table`, `stats`, or `graph`) that a host app can render. Relay the summary and the few rows that matter; do not paste the widget JSON to the user. Card and row `actions` are suggested follow-up tool calls, not completed work.
+Use `tdoms_get_view` for Work Management, Kanban, analytics, dependency graph, build queue, transfer history, task transfers (`taskTransfers`), the remote job monitor (`remoteJobs`), log history (`logHistory`), version conflicts (`versionConflicts`), and the connection list (`connectionList`). Each response carries a `summary` to relay in plain language and a `widget` (`board`, `table`, `stats`, or `graph`) that a host app can render. Relay the summary and the few rows that matter; do not paste the widget JSON to the user. Card and row `actions` are suggested follow-up tool calls, not completed work.
 
 ## Choose the Surface
 
@@ -91,7 +91,8 @@ Some named-tool actions, including task creation, source save, compile, connecti
 
 - Treat create, change, save, connect, disconnect, process, queue, release, checkout, promote, transfer, complete, ratify, resolve, close, schedule, delete, purge, and configuration operations as mutations.
 - Do not equate `OMQRTO/select` with a completed transfer; it discovers eligible targets and may initialize preparatory server state.
-- Stop on authority errors, locks, pre-transfer checks, warnings requiring a decision, version conflicts, stale source markers, compile failures, or changed task state.
+- Stop on authority errors, locks, warnings requiring a decision, version conflicts, stale source markers, compile failures, or changed task state.
+- An answer with `needsDecision: true` (a solution conflict, or pre-transfer checks on a prepared transfer) is a question to put to the person, with the choices it lists. Ask, then continue with the tool its `next` names. Do not report it as a failure and do not decide for them.
 - Preserve server casing and exact codes. Retry a programmer lookup in uppercase only when identity-derived lookup returned no records.
 - Do not broaden to all users, all applications, or unfiltered database queries without a user need.
 - Do not claim that an Octo wizard or view launcher completed work. It only opened UI.

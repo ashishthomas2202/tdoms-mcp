@@ -116,7 +116,12 @@ export class TdomsClient {
 
     if (response.statusCode < 200 || response.statusCode >= 300) {
       const detail = typeof parsed === "object" ? JSON.stringify(parsed) : text;
-      throw new Error(`TD/OMS ${method} ${url.pathname} failed with ${response.statusCode}: ${detail}`);
+      // statusCode and body let a caller treat an answer that needs a decision
+      // (a solution conflict, pre-transfer checks) as data, not as a failure.
+      const error = new Error(`TD/OMS ${method} ${url.pathname} failed with ${response.statusCode}: ${detail}`);
+      error.statusCode = response.statusCode;
+      error.body = parsed;
+      throw error;
     }
 
     return parsed;

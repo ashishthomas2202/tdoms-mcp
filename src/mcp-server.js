@@ -39,8 +39,36 @@ import {
   resolveTicketRequest
 } from "./ticket-links.js";
 
+import {
+  buildConflictProbeRequest,
+  buildConflictResolution,
+  conflictKey,
+  connectionListRowToSolution,
+  describeChoice,
+  describeConflict,
+  isSolutionConflict
+} from "./solution-conflicts.js";
+
 // Tables whose task column is taskNumber instead of fixNumber.
 const TASK_FIELD_BY_TABLE = { [LINK_TABLE]: "taskNumber" };
+// Table names the site's OMRDBA accepts (the Octo client reads the same ones).
+const CONNECTION_LIST_TABLE = "OMSCLV1";
+const TASK_TRANSFER_TABLE = "OMFTH";
+const OBJECT_TRANSFER_TABLE = "OMXObjectTransferHistory";
+const COMPILE_OVERRIDE_TABLE = "OMCOB";
+const LABEL_LINK_TABLE = "OMLBO";
+// Columns a table does not have. A filter on one makes TD/OMS refuse the whole
+// read (OMQF200), so it is left out and the answer says so.
+const MISSING_FIELDS_BY_TABLE = {
+  [OBJECT_TRANSFER_TABLE]: ["taskNumber", "objectLibrary"],
+  [COMPILE_OVERRIDE_TABLE]: ["taskNumber"],
+  [LABEL_LINK_TABLE]: ["applicationCode", "taskNumber", "objectLibrary"],
+  OMLAB: ["applicationCode", "taskNumber", "objectCode", "objectType", "objectLibrary", "memberCode"],
+  // Labels are put on objects, never on a task.
+  OMXLabel: ["applicationCode", "taskNumber", "objectCode", "objectType", "objectLibrary", "memberCode"],
+  OMXComment: ["applicationCode", "taskNumber", "objectCode", "objectType", "objectLibrary", "memberCode"],
+  OMXCommentLink: ["objectLibrary"]
+};
 const TICKET_WORKFLOWS = new Set(["link-issue-to-task", "link-task-to-issue", "unlink-task-from-issue"]);
 const SOLUTION_WORKFLOWS = new Set(["disconnect-solutions", "move-solutions", "change-solution-type"]);
 
@@ -654,22 +682,33 @@ function buildCatalog({ store, clientFactory, clock, workflowPlans, octo, profil
     },
     async (input) => {
       requireConfirmation(input.confirm, "process TD/OMS connection list");
-      const response = await tdomsPost(store, input.connectionId, "OMQRCL", "/process", compact({
-        processProcessingOption: {
-          promptOnConflicts: input.promptOnConflicts ? "1" : "0",
-          forced: input.forced ? "1" : "0"
-        },
-        processData: {
-          applicationCode: input.applicationCode,
-          connectionListCode: input.connectionListCode,
-          taskNumber: input.taskNumber,
-          objectCode: input.objectCode,
-          objectLibrary: input.objectLibrary,
-          objectType: input.objectType,
-          memberCode: input.memberCode,
-          ifsObject: input.ifsObject
-        }
-      }), clientFactory);
+      let response;
+      try {
+        response = await tdomsPost(store, input.connectionId, "OMQRCL", "/process", compact({
+          processProcessingOption: {
+            promptOnConflicts: input.promptOnConflicts ? "1" : "0",
+            forced: input.forced ? "1" : "0"
+          },
+          processData: {
+            applicationCode: input.applicationCode,
+            connectionListCode: input.connectionListCode,
+            taskNumber: input.taskNumber,
+            objectCode: input.objectCode,
+            objectLibrary: input.objectLibrary,
+            objectType: input.objectType,
+            memberCode: input.memberCode,
+            ifsObject: input.ifsObject
+          }
+        }), clientFactory);
+      } catch (error) {
+        // TD/OMS answers 400 (OMQB501 or OMQB504, no text) when an entry cannot
+        // simply be connected. Octo then connects the entries one by one and
+        // shows the conflicts; do the same and hand the choices back.
+        if (error?.statusCode !== 400) throw error;
+        const outcome = await connectFromConnectionList({ store, clientFactory, connectionId: input.connectionId, input });
+        if (!outcome) throw error;
+        return result({ processMessage: error.body?.messageId, ...outcome });
+      }
       return result({ ok: true, response });
     }
   );
@@ -2228,10 +2267,263 @@ function registerSolutionTools(server, store, clientFactory) {
     if (input.confirm !== true) {
       return result({ ok: true, preview: true, posted: false, execution, body, next: "Review the body, obtain user approval, then call tdoms_solution_connect again with confirm: true." });
     }
-    const response = await tdomsPost(store, connectionId, "OMQRSO", "/connect", body, clientFactory);
+    let response;
+    try {
+      response = await tdomsPost(store, connectionId, "OMQRSO", "/connect", body, clientFactory);
+    } catch (error) {
+      if (error?.statusCode !== 400 || !isSolutionConflict(error.body)) throw error;
+      const conflict = rememberConflict(connectionId, error.body, { fromConnectionList: false });
+      return result({ ok: false, posted: true, needsDecision: true, execution, body, conflicts: [conflict], next: CONFLICT_NEXT });
+    }
     const failure = tdomsFailure(response);
     return result({ ok: !failure, posted: true, execution, body, response, ...(failure ? { error: failure } : {}) });
   });
+
+  registerAliasTool(server, "tdoms_solution_conflict_resolve", "Answer a solution conflict that tdoms_connection_list_process or tdoms_solution_connect returned (for example OMQ400B: the object is already active on another task). Pass the object and the number of the choice the person picked: 1 skips, 2 removes the object from the connection list, 3 and up connect it as that choice says. Without confirm: true it only previews. The person decides the choice; never pick a connect choice for them.", {
+    connectionId: common.connectionId,
+    applicationCode: z.string(),
+    taskNumber: z.string().describe("Task the object is being connected to."),
+    objectCode: z.string(),
+    objectType: z.string(),
+    memberCode: z.string().optional(),
+    choice: z.number().int().min(1).describe("Number of the choice, from the conflict's choices."),
+    target: z.string().optional().describe("One of the conflict's targets, for a choice that connects an alternative. Defaults to the first."),
+    confirm: common.confirm
+  }, async (input) => {
+    const connectionId = await resolveConnectionId(store, input.connectionId);
+    const key = `${connectionId}|${conflictKey(input)}`;
+    const pending = pendingConflicts.get(key);
+    if (!pending) {
+      throw new Error(`No open conflict for ${input.objectCode} ${input.objectType} on task ${input.taskNumber}. Run tdoms_connection_list_process (or tdoms_solution_connect) first; its answer lists the conflict and the choices.`);
+    }
+    const conflict = describeConflict(pending.body);
+    const effect = describeChoice(pending.body, input.choice);
+    if (!conflict.choices.some((entry) => entry.choice === input.choice)) {
+      throw new Error(`Choice ${input.choice} is not offered. Choices: ${conflict.choices.map((entry) => `${entry.choice} ${entry.text}`).join("; ")}.`);
+    }
+    if (input.choice === 1) {
+      pendingConflicts.delete(key);
+      return result({ ok: true, posted: false, skipped: true, effect, conflict });
+    }
+    if (input.choice === 2) {
+      if (input.confirm !== true) return result({ ok: true, preview: true, posted: false, effect, conflict, next: "Call again with confirm: true to remove it from the connection list." });
+      const removed = await removeFromConnectionList(store, connectionId, clientFactory, pending.body.solutionResponse);
+      pendingConflicts.delete(key);
+      return result({ ok: removed.ok, posted: true, effect, conflict, ...(removed.ok ? {} : { error: removed.error }) });
+    }
+    const system = summarizeSystemInfo(await tdomsGet(store, connectionId, "OMSINFO", "/system", clientFactory));
+    const application = system.applications.find((entry) => entry.applicationCode === input.applicationCode);
+    const body = buildConflictResolution(pending.body, {
+      choice: input.choice,
+      target: input.target || conflict.targets[0],
+      productionEnvironment: application?.productionEnvironment
+    });
+    const execution = { method: "POST", service: "OMQRSO", path: "/connect" };
+    if (input.confirm !== true) {
+      return result({ ok: true, preview: true, posted: false, execution, effect, conflict, body, next: "Tell the person what this choice does and who else has the object, get their go-ahead, then call again with confirm: true." });
+    }
+    let response;
+    try {
+      response = await tdomsPost(store, connectionId, "OMQRSO", "/connect", body, clientFactory);
+    } catch (error) {
+      if (error?.statusCode !== 400 || !isSolutionConflict(error.body)) throw error;
+      const again = rememberConflict(connectionId, error.body, pending);
+      return result({ ok: false, posted: true, needsDecision: true, execution, body, conflicts: [again], next: CONFLICT_NEXT });
+    }
+    const failure = tdomsFailure(response);
+    if (failure) return result({ ok: false, posted: true, execution, effect, body, response, error: failure });
+    pendingConflicts.delete(key);
+    const removed = pending.fromConnectionList
+      ? await removeFromConnectionList(store, connectionId, clientFactory, pending.body.solutionResponse)
+      : { ok: true };
+    return result({
+      ok: true,
+      posted: true,
+      execution,
+      effect,
+      body,
+      response,
+      ...(removed.ok ? {} : { warning: `Connected, but the entry is still on the connection list: ${removed.error}` }),
+      next: `${conflict.object.objectCode} ${conflict.object.objectType} is now on task ${input.taskNumber}. ${conflict.otherTask ? `Task ${conflict.otherTask} still has it too, so the two changes must be brought together before promotion. ` : ""}Check it out with tdoms_transfer_select_targets.`
+    });
+  });
+}
+
+const CONFLICT_NEXT = "Show the person each conflict: the object, the task that already has it, and the numbered choices. Ask which choice to take; a connect choice lets two tasks change the same object, so it is theirs to decide. Then call tdoms_solution_conflict_resolve with the object, the choice number and confirm: true.";
+
+// Conflict answers wait here between the first connect and the person's choice.
+const pendingConflicts = new Map();
+
+function rememberConflict(connectionId, body, { fromConnectionList = false } = {}) {
+  const conflict = describeConflict(body);
+  const key = `${connectionId}|${conflictKey(conflict.object)}`;
+  if (pendingConflicts.size > 200) pendingConflicts.delete(pendingConflicts.keys().next().value);
+  pendingConflicts.set(key, { body, fromConnectionList });
+  // "Remove from connection list" means nothing for an object that was connected directly.
+  return fromConnectionList ? conflict : { ...conflict, choices: conflict.choices.filter((choice) => choice.action !== "*REMOVE") };
+}
+
+async function removeFromConnectionList(store, connectionId, clientFactory, solution = {}) {
+  try {
+    const response = await tdomsPost(store, connectionId, "OMQRCL", "/delete", {
+      applicationCode: solution.applicationCode,
+      connectionListCode: "*USER",
+      taskNumber: solution.fixNumber ?? solution.taskNumber,
+      objectCode: solution.objectCode,
+      objectLibrary: solution.objectLibrary,
+      objectType: solution.objectType,
+      memberCode: hasValue(solution.memberCode) ? solution.memberCode : "*NONE"
+    }, clientFactory);
+    const failure = tdomsFailure(response);
+    return failure ? { ok: false, error: failure } : { ok: true };
+  } catch (error) {
+    return { ok: false, error: String(error?.message || error) };
+  }
+}
+
+// Connect the entries of the person's connection list one by one, as Octo does
+// after OMQRCL/process is refused. Returns undefined when the list holds
+// nothing for the task, so the caller can report the original refusal.
+async function connectFromConnectionList({ store, clientFactory, connectionId, input }) {
+  const connection = await store.getConnection(connectionId);
+  const listCode = hasValue(input.connectionListCode) && input.connectionListCode !== "*USER"
+    ? input.connectionListCode
+    : String(connection?.username || "").toUpperCase();
+  const listed = extractRecords(await queryDatabase(store, connectionId, {
+    table: CONNECTION_LIST_TABLE,
+    fieldSelections: compactArray([
+      { field: "applicationCode", value: input.applicationCode, operator: "EQ" },
+      { field: "fixNumber", value: input.taskNumber, operator: "EQ" },
+      hasValue(listCode) && { field: "connectionListCode", value: listCode, operator: "EQ" }
+    ]),
+    pageNumber: 1,
+    recordsPerPage: 50,
+    returnTotalRecords: true
+  }, clientFactory));
+  const wanted = (row) => (!hasValue(input.objectCode) || input.objectCode === "*ALL" || sameText(row.objectCode, input.objectCode))
+    && (!hasValue(input.objectType) || sameText(row.objectType, input.objectType))
+    && (!hasValue(input.objectLibrary) || sameText(row.objectLibrary, input.objectLibrary));
+  const seen = new Set();
+  const rows = listed.filter(wanted).filter((row) => {
+    const key = [row.objectCode, row.objectType, row.memberCode].map((part) => String(part ?? "").trim()).join("|");
+    return seen.has(key) ? false : seen.add(key);
+  });
+  if (rows.length === 0) return undefined;
+
+  const connected = [];
+  const conflicts = [];
+  const failed = [];
+  for (const row of rows) {
+    const solution = connectionListRowToSolution(row);
+    const name = [row.objectLibrary, row.objectCode].filter(hasValue).join("/") + ` ${row.objectType || ""}`.trimEnd();
+    try {
+      const response = await tdomsPost(store, connectionId, "OMQRSO", "/connect", buildConflictProbeRequest(solution), clientFactory);
+      const failure = tdomsFailure(response);
+      if (failure) {
+        failed.push({ object: name, error: failure });
+        continue;
+      }
+      connected.push(name);
+      await removeFromConnectionList(store, connectionId, clientFactory, solution);
+    } catch (error) {
+      if (error?.statusCode === 400 && isSolutionConflict(error.body)) {
+        conflicts.push(rememberConflict(connectionId, error.body, { fromConnectionList: true }));
+      } else {
+        failed.push({ object: name, error: String(error?.message || error) });
+      }
+    }
+  }
+  const needsDecision = conflicts.length > 0;
+  // OMQRCL/process connects every entry it can before it reports the refusal,
+  // so read what the task holds now rather than guess.
+  let onTask;
+  try {
+    onTask = extractRecords(await queryDatabase(store, connectionId, {
+      table: SOLUTION_TABLE,
+      fieldSelections: [
+        { field: "applicationCode", value: input.applicationCode, operator: "EQ" },
+        { field: "fixNumber", value: input.taskNumber, operator: "EQ" }
+      ],
+      pageNumber: 1,
+      recordsPerPage: 100,
+      returnTotalRecords: true
+    }, clientFactory)).map((row) => `${row.objectCode} ${row.objectType}`.trim());
+  } catch {
+    onTask = undefined;
+  }
+  return {
+    ok: !needsDecision && failed.length === 0,
+    needsDecision,
+    connected,
+    ...(onTask ? { onTask } : {}),
+    conflicts,
+    failed,
+    next: needsDecision
+      ? CONFLICT_NEXT
+      : failed.length
+        ? "Some entries could not be connected; see failed."
+        : "Connected. Continue with tdoms_transfer_select_targets to check out."
+  };
+}
+
+// Pre-transfer checks of a prepared transfer: what each check found (OMPTT)
+// and who may accept it (OMPTC authorisationCode: 2 programmer, 3 manager,
+// 9 nobody). TD/OMS does not record the acceptance; Octo only lets the person
+// go on once every check is ticked, and so does this server.
+async function readPreTransferChecks(store, connectionId, clientFactory, transferNumber, applicationCode) {
+  const found = extractRecords(await queryDatabase(store, connectionId, {
+    table: "OMPTT",
+    fieldSelections: [{ field: "transferCode", value: transferNumber, operator: "EQ" }],
+    pageNumber: 1,
+    recordsPerPage: 50,
+    returnTotalRecords: true
+  }, clientFactory));
+  if (found.length === 0) return { checks: [], blocked: false };
+  const definitions = extractRecords(await queryDatabase(store, connectionId, {
+    table: "OMPTC",
+    pageNumber: 1,
+    recordsPerPage: 50,
+    returnTotalRecords: true
+  }, clientFactory));
+  const application = applicationCode || found[0]?.applicationCode;
+  let role;
+  try {
+    const system = await tdomsGet(store, connectionId, "OMSINFO", "/system", clientFactory);
+    const entry = (system?.applications || []).find((item) => sameText(item.applicationCode, application));
+    role = hasValue(entry?.authorizationCode) ? String(entry.authorizationCode).trim() : entry?.isManager ? "3" : entry?.isProgrammer ? "2" : undefined;
+  } catch {
+    role = undefined;
+  }
+  const bySequence = new Map();
+  for (const row of found) {
+    const sequence = Number(row.sequenceNumber);
+    if (!bySequence.has(sequence)) bySequence.set(sequence, []);
+    bySequence.get(sequence).push(compact({
+      objectCode: row.objectCode,
+      objectType: row.objectType,
+      taskNumber: row.fixNumber,
+      relatedTaskNumber: row.relatedFixNumber,
+      relatedObjectCode: row.relatedObjectCode,
+      relatedObjectType: row.relatedObjectType,
+      relatedObjectLibrary: row.relatedObjectLibrary
+    }));
+  }
+  const checks = [...bySequence].map(([sequence, findings]) => {
+    const definition = definitions.find((item) => Number(item.sequenceNumber) === sequence) || {};
+    const needs = String(definition.authorisationCode ?? "").trim();
+    const acceptedBy = { 2: "a programmer or manager", 3: "a manager", 9: "nobody (it blocks the transfer)" }[needs] || "unknown";
+    const canAccept = needs === "9" ? false
+      : role === undefined || !needs ? null
+        : needs === "2" ? ["2", "3"].includes(role)
+          : needs === "3" ? role === "3"
+            : null;
+    return { check: definition.descriptionType || `Check ${sequence}`, sequenceNumber: sequence, acceptedBy, canAccept, findings };
+  });
+  return { checks, blocked: checks.some((check) => check.canAccept === false) };
+}
+
+function sameText(left, right) {
+  return String(left ?? "").trim().toUpperCase() === String(right ?? "").trim().toUpperCase();
 }
 
 function normalizeTicketActionBody(input) {
@@ -2433,31 +2725,30 @@ function registerFamilyTools(server, { store, clientFactory }) {
     ["tdoms_task_tickets", "List tracker issue links (Jira and similar) for a task from OMXRequestTaskLink.", LINK_TABLE],
     ["tdoms_task_backlinks", "List tracker issue links for a task from OMXRequestTaskLink.", LINK_TABLE],
     ["tdoms_task_comments", "List comments related to a task when available.", "OMXCommentLink"],
-    ["tdoms_task_labels", "List labels related to a task when available.", "OMXLabel"],
-    ["tdoms_task_log_history", "List log history rows related to a task.", "OMXLogHistoryExtended"],
-    ["tdoms_task_transfer_history", "List transfer history rows related to a task.", "OMXObjectTransferHistory"],
+    ["tdoms_task_labels", "List the labels of the site. TD/OMS puts labels on objects, not tasks: use tdoms_label_list with objectCode for one object's labels.", "OMXLabel"],
+    ["tdoms_task_transfer_history", "List the transfers of a task (OMFTH, one row per transfer). Object transfer history has no task column.", TASK_TRANSFER_TABLE],
     ["tdoms_task_build_queue", "List build queue rows related to a task.", "OMXCreateObjectMonitorExtended"],
     ["tdoms_task_compile_results", "List compile result rows related to a task.", "OMXCreateObjectMonitorExtended"],
     ["tdoms_request_search", "Search TD/OMS requests.", "OMXRequest"],
     ["tdoms_request_get", "Get one TD/OMS request.", "OMXRequest"],
     ["tdoms_solution_search", "Search TD/OMS solutions/connected objects.", "OMXSolutionExtended"],
     ["tdoms_solution_get", "Get one TD/OMS solution/connected object.", "OMXSolutionExtended"],
-    ["tdoms_solution_compile_overrides", "List compile overrides for a solution.", "OMXCompileOverrideExtended"],
-    ["tdoms_solution_transfer_history", "List transfer history for a solution.", "OMXObjectTransferHistory"],
+    ["tdoms_solution_compile_overrides", "List compile overrides (create commands, OMCOB) for an object. Filter by objectCode and objectType; the table has no task column.", COMPILE_OVERRIDE_TABLE],
+    ["tdoms_solution_transfer_history", "List transfer history for a solution's object. Filter by objectCode and objectType; with only a task it lists the task's transfers.", "OMXObjectTransferHistory"],
     ["tdoms_solution_build_queue", "List build queue rows for a solution.", "OMXCreateObjectMonitorExtended"],
     ["tdoms_solution_compile_results", "List compile results for a solution.", "OMXCreateObjectMonitorExtended"],
     ["tdoms_object_search", "Search TD/OMS objects/components.", "OMXObjectExtended"],
     ["tdoms_object_get", "Get object/component rows.", "OMXObjectExtended"],
     ["tdoms_object_details", "Get object/member detail rows.", "OMXObjectDetailExtended"],
     ["tdoms_object_members", "List object members/details.", "OMXObjectDetailExtended"],
-    ["tdoms_object_transfer_history", "List object transfer history.", "OMXObjectTransferHistory"],
+    ["tdoms_object_transfer_history", "List the transfer history of an object. Filter by objectCode and objectType; with only a task it lists the task's transfers.", "OMXObjectTransferHistory"],
     ["tdoms_object_version_conflicts", "List object version conflicts.", "OMXObjectVersionConflict"],
     ["tdoms_branch_search", "Search TD/OMS branches.", "OMXTransferPath"],
     ["tdoms_branch_get", "Get TD/OMS branch rows.", "OMXTransferPath"],
     ["tdoms_branch_tasks", "List tasks assigned to a branch/path.", "OMXFixExtended"],
     ["tdoms_branch_solutions", "List solutions connected to branch tasks.", "OMXSolutionExtended"],
-    ["tdoms_connection_list_get", "Get connection-list metadata rows.", "OMXConnectionListExtended"],
-    ["tdoms_connection_list_entries", "List connection-list entries.", "OMXConnectionListEntryExtended"],
+    ["tdoms_connection_list_get", "Get connection-list rows.", CONNECTION_LIST_TABLE],
+    ["tdoms_connection_list_entries", "List connection-list entries (OMSCLV1). Filter with fieldSelections on connectionListCode, the signed-in user's profile.", CONNECTION_LIST_TABLE],
     ["tdoms_build_queue_list", "List build queue entries.", "OMXCreateObjectMonitorExtended"],
     ["tdoms_build_queue_for_task", "List build queue entries for a task.", "OMXCreateObjectMonitorExtended"],
     ["tdoms_build_queue_for_solution", "List build queue entries for a solution.", "OMXCreateObjectMonitorExtended"],
@@ -2468,8 +2759,8 @@ function registerFamilyTools(server, { store, clientFactory }) {
     ["tdoms_managed_deployment_list", "List managed deployments.", "OMXManagedDeploymentExtended"],
     ["tdoms_remote_job_list", "List remote jobs.", "OMXRemoteJobMonitorExtended"],
     ["tdoms_remote_job_get", "Get remote job rows.", "OMXRemoteJobMonitorExtended"],
-    ["tdoms_comment_list", "List comments.", "OMXComment"],
-    ["tdoms_label_list", "List labels.", "OMXLabel"],
+    ["tdoms_comment_list", "List comments. With an application, task or object it lists the comment headers (OMXCommentLink: who, when, short text, commentID); without, the comment text lines (OMXComment) - filter those with fieldSelections on commentID.", "OMXComment"],
+    ["tdoms_label_list", "List labels (OMLAB). With objectCode it lists the label links of that object (OMLBO: labelID per object).", "OMLAB"],
     ["tdoms_user_option_list", "List user options.", "OMXUserOption"],
     ["tdoms_dashboard_list", "List dashboard definitions.", "OMDSH"],
     ["tdoms_dashboard_missing_source", "Run/query missing-source dashboard data when represented in tables.", "OMXObjectExtended"],
@@ -2481,6 +2772,25 @@ function registerFamilyTools(server, { store, clientFactory }) {
     ["tdoms_admin_saved_searches", "List reusable saved search rows when available.", "OMXStoredSearchTerm"],
     ["tdoms_admin_saved_search_run", "Run a reusable saved search by querying stored search metadata.", "OMXStoredSearchTerm"]
   ];
+
+  registerAliasTool(server, "tdoms_task_log_history", "List the TD/OMS jobs logged for a task (transfers, compiles) through OMQRLH/getLogHistory, newest first. Read one job's messages with tdoms_log_messages.", {
+    connectionId,
+    applicationCode,
+    taskNumber: z.string().optional(),
+    requestNumber: z.string().optional(),
+    jobName: z.string().optional(),
+    jobNumber: z.union([z.string(), z.number()]).optional(),
+    user: z.string().optional().describe("User profile that ran the job."),
+    startDate: z.string().optional(),
+    startTime: z.string().optional(),
+    pageNumber: z.number().int().min(1).default(1),
+    recordsPerPage: z.number().int().min(1).max(50).default(25)
+  }, async (input) => {
+    const body = logHistoryBody(input);
+    const response = await tdomsPost(store, input.connectionId, "OMQRLH", "/getLogHistory", body, clientFactory);
+    const failure = tdomsFailure(response);
+    return result({ ok: !failure, ...(failure ? { error: failure } : {}), total: response?.totalRecords, jobs: response?.jobLogsHistory || [], body });
+  });
 
   for (const [name, description, table, returnFields] of queryTools) {
     registerDatabaseTool(server, { name, description, table, returnFields, store, clientFactory });
@@ -2497,8 +2807,8 @@ function registerFamilyTools(server, { store, clientFactory }) {
     requests: await safeQuery(store, input.connectionId, taskQuery(LINK_TABLE, input), clientFactory),
     tickets: await safeQuery(store, input.connectionId, taskQuery(LINK_TABLE, input), clientFactory),
     comments: await safeQuery(store, input.connectionId, taskQuery("OMXCommentLink", input), clientFactory),
-    labels: await safeQuery(store, input.connectionId, taskQuery("OMXLabel", input), clientFactory),
-    transferHistory: await safeQuery(store, input.connectionId, taskQuery("OMXObjectTransferHistory", input), clientFactory),
+    labels: await safeQuery(store, input.connectionId, { table: "OMXLabel", pageNumber: 1, recordsPerPage: 50, returnTotalRecords: true }, clientFactory),
+    transferHistory: await safeQuery(store, input.connectionId, taskQuery("OMFTH", input), clientFactory),
     buildQueue: await safeQuery(store, input.connectionId, taskQuery("OMXCreateObjectMonitorExtended", input), clientFactory),
     compileResults: await safeQuery(store, input.connectionId, taskQuery("OMXCreateObjectMonitorExtended", input), clientFactory)
   }));
@@ -2670,14 +2980,35 @@ function registerFamilyTools(server, { store, clientFactory }) {
       targetSubEnvironments: input.targetSubEnvironments,
       confirmation: input.confirmation
     });
-    const response = await tdomsPost(store, input.connectionId, "OMQRTO", "/prepare", body, clientFactory);
+    let response;
+    try {
+      response = await tdomsPost(store, input.connectionId, "OMQRTO", "/prepare", body, clientFactory);
+    } catch (error) {
+      // 409 is not a failure: the transfer is prepared, and TD/OMS found
+      // pre-transfer checks the person has to accept first.
+      if (error?.statusCode !== 409 || !hasValue(error.body?.transferNumber)) throw error;
+      const checks = await readPreTransferChecks(store, input.connectionId, clientFactory, error.body.transferNumber, input.application);
+      return result({
+        ok: true,
+        prepared: true,
+        needsDecision: true,
+        transferNumber: error.body.transferNumber,
+        preTransferChecks: checks,
+        response: error.body,
+        body,
+        next: checks.blocked
+          ? "The transfer is prepared but cannot run: at least one pre-transfer check is not the person's to accept (see preTransferChecks). Tell them which check and who can accept it. Cancel with tdoms_transfer_cancel if it will not be used."
+          : "The transfer is prepared. Show the person each pre-transfer check and what it found, and ask whether to go on. On their yes, call tdoms_transfer_execute_number with this transferNumber, confirmChecks: true and confirm: true."
+      });
+    }
     return result({ ok: true, response, body, next: "If prepare returns a transferNumber, call tdoms_transfer_execute_number. If it returns warnings/conflicts, inspect them before executing." });
   });
 
-  registerAliasTool(server, "tdoms_transfer_execute_number", "Execute a prepared TD/OMS transfer through OMQRTO/execute using a transferNumber. Requires confirm: true.", {
+  registerAliasTool(server, "tdoms_transfer_execute_number", "Execute a prepared TD/OMS transfer through OMQRTO/execute using a transferNumber. Requires confirm: true. When the transfer has pre-transfer checks, the person must accept them first: pass confirmChecks: true only after they did.", {
     connectionId,
     transferNumber: z.string().max(20),
     schedules: z.array(z.record(z.string(), z.unknown())).default([]),
+    confirmChecks: z.boolean().optional().describe("true once the person accepted the transfer's pre-transfer checks."),
     confirm
   }, async (input) => {
     requireConfirmation(input.confirm, "execute TD/OMS transfer");
@@ -2685,6 +3016,24 @@ function registerFamilyTools(server, { store, clientFactory }) {
       transferNumber: input.transferNumber,
       schedules: input.schedules
     });
+    let checks;
+    try {
+      checks = await readPreTransferChecks(store, input.connectionId, clientFactory, input.transferNumber);
+    } catch {
+      checks = undefined;
+    }
+    if (checks?.checks.length && (checks.blocked || input.confirmChecks !== true)) {
+      return result({
+        ok: false,
+        posted: false,
+        needsDecision: true,
+        transferNumber: input.transferNumber,
+        preTransferChecks: checks,
+        next: checks.blocked
+          ? "Not executed: a pre-transfer check is not the person's to accept. Tell them which check and who can accept it."
+          : "Not executed: this transfer has pre-transfer checks. Show them to the person, and on their yes call again with confirmChecks: true."
+      });
+    }
     const response = await tdomsPost(store, input.connectionId, "OMQRTO", "/execute", body, clientFactory);
     return result({ ok: true, response, body, next: "Call tdoms_transfer_progress_number with the transferNumber or returned job to monitor completion." });
   });
@@ -2742,6 +3091,11 @@ function registerFamilyTools(server, { store, clientFactory }) {
     confirm
   }, async (input) => {
     requireConfirmation(input.confirm, "create TD/OMS new object");
+    if (sameText(input.newObjectType, "*DTAARA")) {
+      // OMQRNO/add treats every object as source-backed and refuses a data
+      // area with OMQ1047 "new source member can not be blanks".
+      throw new Error("A data area is created with tdoms_data_area_create (applicationCode, taskNumber, environment, dataArea, library, type, length, initialValue, description), not with tdoms_new_object_create.");
+    }
     const body = compact({
       applicationCode: input.applicationCode,
       task: input.task,
@@ -2978,18 +3332,62 @@ function registerDatabaseTool(server, { name, description, table, returnFields, 
     recordsPerPage: z.number().int().min(1).max(50).default(25),
     returnTotalRecords: z.boolean().default(true)
   }, async (input) => {
+    let useTable = input.table || table;
+    // Object transfer history has no task column; a read for a task alone
+    // means the task's transfers.
+    if (!input.table && useTable === OBJECT_TRANSFER_TABLE && hasValue(input.taskNumber) && !hasValue(input.objectCode)) {
+      useTable = TASK_TRANSFER_TABLE;
+    }
+    // Labels: OMLAB holds the labels, OMLBO which objects carry them.
+    if (!input.table && useTable === "OMLAB" && hasValue(input.objectCode)) {
+      useTable = LABEL_LINK_TABLE;
+    }
+    // Comment text (OMXComment) is keyed by commentID only; what a comment is
+    // about is in OMXCommentLink.
+    if (!input.table && useTable === "OMXComment" && (hasValue(input.applicationCode) || hasValue(input.taskNumber) || hasValue(input.objectCode))) {
+      useTable = "OMXCommentLink";
+    }
+    const missing = (MISSING_FIELDS_BY_TABLE[useTable] || []).filter((field) => hasValue(input[field]));
+    const usable = { ...input };
+    for (const field of missing) delete usable[field];
     const response = await queryDatabase(store, input.connectionId, {
-      table: input.table || table,
+      table: useTable,
       returnFields: input.returnFields || returnFields,
-      fieldSelections: input.fieldSelections || commonFieldSelections(input, input.table || table),
+      fieldSelections: input.fieldSelections || commonFieldSelections(usable, useTable),
       whereClause: input.whereClause,
       sortFields: input.sortFields,
       pageNumber: input.pageNumber ?? 1,
       recordsPerPage: input.recordsPerPage ?? 25,
       returnTotalRecords: input.returnTotalRecords ?? true
     }, clientFactory);
-    return result({ ok: true, table: input.table || table, response });
+    // A read TD/OMS refuses (*TERM) is not ok, whatever the HTTP status says.
+    const failure = tdomsFailure(response);
+    return result({
+      ok: !failure,
+      table: useTable,
+      ...(failure ? { error: failure } : {}),
+      ...(missing.length && !input.fieldSelections ? { ignoredFilters: missing, note: `${useTable} has no ${missing.join(", ")} column, so that filter was left out.` } : {}),
+      response
+    });
   });
+}
+
+// OMQRLH/getLogHistory wants this nested request; a flat one returns nothing.
+function logHistoryBody(input) {
+  return {
+    applicationCode: input.applicationCode,
+    pagingDetails: { pageNumber: input.pageNumber ?? 1, pageSize: input.recordsPerPage ?? 25 },
+    filterRecords: compact({
+      taskNumber: input.taskNumber,
+      requestNumber: input.requestNumber,
+      jobName: input.jobName,
+      jobNumber: input.jobNumber,
+      userIDOrUserClass: input.user,
+      startDate: input.startDate,
+      startTime: input.startTime
+    }),
+    searchFlags: { exactMatch: true, caseSensitive: false, isOROperator: false }
+  };
 }
 
 function registerEndpointTool(server, { name, description, service, path, store, clientFactory, confirm, allowPathOverride = false, method = "POST" }) {

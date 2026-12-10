@@ -172,6 +172,7 @@ const CHANGE = [
   "tdoms_ifs_save",
   "tdoms_connection_list_add",
   "tdoms_connection_list_process",
+  "tdoms_solution_conflict_resolve",
   "tdoms_compile_queue_add",
   "tdoms_compile_queue_release",
   "tdoms_compile_task",
