@@ -19,7 +19,7 @@ export const VIEW_DESCRIPTIONS = Object.freeze({
   buildQueue: "Build queue and compile status rows as a table.",
   transferHistory: "Transfer history of objects as a table. Filter by objectCode; it has no task filter.",
   taskTransfers: "Transfers of one task (or the newest of an application), newest first: from, to, who, when, error flag.",
-  remoteJobs: "Remote job monitor: transfers sent to other systems (stores, test machines) with their status, newest first. Filter by taskNumber or status.",
+  remoteJobs: "Remote job monitor: transfers sent to other systems with their status, newest first. Filter by taskNumber or status.",
   logHistory: "Jobs TD/OMS logged for a task (transfers, compiles), newest first.",
   versionConflicts: "Object version conflicts of a task: which other task changed the same object, and whether it is confirmed.",
   connectionList: "The signed-in person's connection list: objects waiting to be connected to a task."

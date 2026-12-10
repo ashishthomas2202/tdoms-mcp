@@ -59,7 +59,7 @@ Columns are task statuses in the order they first appear. The board is built fro
 
 ### table
 
-Used by `workManagement`, `buildQueue`, and `transferHistory`.
+Used by `workManagement`, `buildQueue`, `transferHistory` (an object's transfers), `taskTransfers` (a task's transfers), `remoteJobs` (the remote job monitor), `logHistory` (jobs logged for a task), `versionConflicts`, and `connectionList` (the signed-in person's connection list).
 
 ```json
 {

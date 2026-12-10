@@ -172,7 +172,7 @@ Ratification:
 
 ## Logs, Spool Files, And Remote Jobs
 
-- Remote job monitor: `tdoms_get_view` `remoteJobs` lists what was sent to other systems (stores, test machines) with status, newest first; filter by `taskNumber` or `status`. `taskTransfers` lists a task's transfers and `logHistory` the jobs TD/OMS logged for it. Read one job's messages with `tdoms_log_messages`.
+- Remote job monitor: `tdoms_get_view` `remoteJobs` lists what was sent to other systems with status, newest first; filter by `taskNumber` or `status`. `taskTransfers` lists a task's transfers and `logHistory` the jobs TD/OMS logged for it. Read one job's messages with `tdoms_log_messages`.
 - A data area is created with `tdoms_data_area_create`, never `tdoms_new_object_create`.
 
 - Use `logs` discovery or full log-history/message tools; preserve job and message identifiers.
